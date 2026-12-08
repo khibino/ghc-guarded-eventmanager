@@ -1,0 +1,4 @@
+duplex N=4 pairs=1 mio=269380 compat=297955 guard=200836
+duplex N=4 pairs=4 mio=748571 compat=763928 guard=689241
+duplex N=16 pairs=1 mio=162902 compat=328616 guard=192804
+duplex N=16 pairs=4 mio=767495 compat=1138633 guard=742142

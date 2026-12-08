@@ -1,0 +1,45 @@
+cabal-version:      2.4
+name:               guarded-io
+version:            0.0.0.1
+synopsis:           fd をガードオブジェクトで包む I/O 待ちの試作(Linux epoll)
+build-type:         Simple
+extra-doc-files:    README.md
+
+common shared
+    default-language: Haskell2010
+    ghc-options:      -Wall
+
+library
+    import:           shared
+    hs-source-dirs:   src
+    exposed-modules:  System.IO.Guarded
+                      System.IO.Guarded.Core
+                      System.IO.Guarded.Posix
+                      System.IO.Guarded.Compat
+                      System.IO.Guarded.Atomic
+    c-sources:        cbits/guarded.c
+    cc-options:       -O2 -Wall
+    build-depends:    base >=4.18 && <5, containers, bytestring, stm, array
+
+test-suite guarded-test
+    import:           shared
+    type:             exitcode-stdio-1.0
+    hs-source-dirs:   test
+    main-is:          Main.hs
+    ghc-options:      -threaded -rtsopts "-with-rtsopts=-N4"
+    build-depends:    base, bytestring, stm, guarded-io
+
+test-suite compat-test
+    import:           shared
+    type:             exitcode-stdio-1.0
+    hs-source-dirs:   test
+    main-is:          Compat.hs
+    ghc-options:      -threaded -rtsopts "-with-rtsopts=-N4"
+    build-depends:    base, bytestring, stm, guarded-io
+
+executable guarded-bench
+    import:           shared
+    hs-source-dirs:   bench
+    main-is:          Bench.hs
+    ghc-options:      -threaded -rtsopts -O2
+    build-depends:    base, bytestring, guarded-io

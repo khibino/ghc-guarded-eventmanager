@@ -1,0 +1,9 @@
+N=1 pairs=1 mio=68559 compat=26019 guard=21391
+N=1 pairs=16 mio=83125 compat=29742 guard=22796
+N=1 pairs=256 mio=67422 compat=28978 guard=17466
+N=4 pairs=1 mio=9365 compat=11877 guard=15657
+N=4 pairs=16 mio=197823 compat=19279 guard=62821
+N=4 pairs=256 mio=181110 compat=14524 guard=66971
+N=16 pairs=1 mio=4512 compat=10608 guard=12437
+N=16 pairs=16 mio=94514 compat=20393 guard=43984
+N=16 pairs=256 mio=435864 compat=12908 guard=44221
