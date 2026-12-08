@@ -1,0 +1,51 @@
+diff --git a/dnsext-bowline/bowline/Monitor.hs b/dnsext-bowline/bowline/Monitor.hs
+index 02aa1dad..5d9e3068 100644
+--- a/dnsext-bowline/bowline/Monitor.hs
++++ b/dnsext-bowline/bowline/Monitor.hs
+@@ -7,7 +7,8 @@ module Monitor (
+ 
+ -- GHC packages
+ import Control.Applicative ((<|>))
+-import Control.Concurrent (forkFinally, getNumCapabilities, threadWaitRead)
++import Control.Concurrent (forkFinally, getNumCapabilities)
++import Network.Socket.Internal (waitReadSocket)
+ import Control.Concurrent.Async (waitSTM)
+ import Control.Concurrent.STM (STM, atomically)
+ import Control.Exception (SomeException, throwIO)
+@@ -302,7 +303,7 @@ withWait qstm blockAct =
+                 <|> (Right <$> waitSTM a)
+ 
+ socketWaitRead :: Socket -> IO ()
+-socketWaitRead sock = S.withFdSocket sock $ threadWaitRead . fromIntegral
++socketWaitRead sock = waitReadSocket sock
+ 
+ {- FOURMOLU_DISABLE -}
+ getShowParam :: Config -> [String] -> [String] -> IO [String]
+diff --git a/dnsext-iterative/DNS/Iterative/Query/SocketClose.hs b/dnsext-iterative/DNS/Iterative/Query/SocketClose.hs
+index 877a23d1..a38be9ee 100644
+--- a/dnsext-iterative/DNS/Iterative/Query/SocketClose.hs
++++ b/dnsext-iterative/DNS/Iterative/Query/SocketClose.hs
+@@ -3,21 +3,15 @@ module DNS.Iterative.Query.SocketClose where
+ 
+ -- GHC
+ import Control.Monad
+-import GHC.Conc (closeFdWith)
+ import System.Posix.Types (Fd)
+ import Foreign.C.Types
+ 
+ -- network
+ import Network.Socket (Socket)
+-import Network.Socket.Internal (invalidateSocket)
++import Network.Socket.Internal (closeSocketWith)
+ 
+ withClose :: (Fd -> IO ()) -> Socket -> IO ()
+-withClose closeFd_ s = invalidateSocket s (\_ -> return ()) $ \oldfd -> do
+-    -- closeFdWith avoids the deadlock of IO manager.
+-    closeFdWith closeFd_ (toFd oldfd)
+-  where
+-    toFd :: CInt -> Fd
+-    toFd = fromIntegral
++withClose = closeSocketWith
+ 
+ closeFd :: Fd -> IO ()
+ closeFd = void . c_close . fromIntegral

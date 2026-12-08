@@ -1,0 +1,347 @@
+diff -ru -x dist-newstyle -x '*.log' -x config.status -x 'HsNet*' -x autom4te.cache -x network.buildinfo network-3.2.9.0/Network/Socket/ByteString/IO.hsc ../b/network-3.2.9.0/Network/Socket/ByteString/IO.hsc
+--- network-3.2.9.0/Network/Socket/ByteString/IO.hsc	2001-09-09 10:46:40.000000000 +0900
++++ ../b/network-3.2.9.0/Network/Socket/ByteString/IO.hsc	2026-12-04 00:03:57.571808291 +0900
+@@ -38,7 +38,7 @@
+     , Cmsg(..)
+     ) where
+ 
+-import Control.Concurrent (threadWaitWrite, rtsSupportsBoundThreads)
++import Control.Concurrent (rtsSupportsBoundThreads)
+ import Data.ByteString (ByteString)
+ import qualified Data.ByteString as B
+ import Data.ByteString.Internal (createAndTrim)
+@@ -83,7 +83,7 @@
+ 
+ waitWhen0 :: Int -> Socket -> IO ()
+ waitWhen0 0 s = when rtsSupportsBoundThreads $
+-    withFdSocket s $ \fd -> threadWaitWrite $ fromIntegral fd
++    waitWriteSocket s
+ waitWhen0 _ _ = return ()
+ 
+ -- | Send data to the socket.  The socket must be connected to a
+diff -ru -x dist-newstyle -x '*.log' -x config.status -x 'HsNet*' -x autom4te.cache -x network.buildinfo network-3.2.9.0/Network/Socket/Handle.hs ../b/network-3.2.9.0/Network/Socket/Handle.hs
+--- network-3.2.9.0/Network/Socket/Handle.hs	2001-09-09 10:46:40.000000000 +0900
++++ ../b/network-3.2.9.0/Network/Socket/Handle.hs	2026-12-04 00:03:57.572294387 +0900
+@@ -5,6 +5,7 @@
+ import System.IO (BufferMode (..), Handle, IOMode (..), hSetBuffering)
+ 
+ import Network.Socket.Types
++import System.IO.Guarded.Core (detachGuard)
+ 
+ -- | Turns a Socket into an 'Handle'. By default, the new handle is
+ -- unbuffered. Use 'System.IO.hSetBuffering' to change the buffering.
+@@ -21,6 +22,8 @@
+ -- sequence with appropriate handshakes specified by the protocol.
+ socketToHandle :: Socket -> IOMode -> IO Handle
+ socketToHandle s mode = invalidateSocket s err $ \oldfd -> do
++    -- Give the descriptor up: remove it from epoll without closing it.
++    detachGuard (socketGuard s)
+     h <- fdToHandle' oldfd (Just GHC.IO.Device.Stream) True (show s) mode True {-bin-}
+     hSetBuffering h NoBuffering
+     return h
+diff -ru -x dist-newstyle -x '*.log' -x config.status -x 'HsNet*' -x autom4te.cache -x network.buildinfo network-3.2.9.0/Network/Socket/Internal.hs ../b/network-3.2.9.0/Network/Socket/Internal.hs
+--- network-3.2.9.0/Network/Socket/Internal.hs	2001-09-09 10:46:40.000000000 +0900
++++ ../b/network-3.2.9.0/Network/Socket/Internal.hs	2026-12-04 00:03:57.572499629 +0900
+@@ -51,11 +51,22 @@
+     -- * Null socket address type
+     , NullSockAddr (..)
+ 
++    -- * Guard helpers
++    , guardToIOError
++    , waitReadSocket
++    , waitWriteSocket
++    , closeSocketWith
++    , socketGuard
++
+     -- * Low-level helpers
++    , invalidateSocket
+     , zeroMemory
+     ) where
+ 
+-import GHC.Conc (threadWaitRead, threadWaitWrite)
++import qualified Control.Exception as E
++import qualified System.IO.Guarded.Core as G
++import System.Posix.Types (Fd)
++import Foreign.C.Error (eAGAIN, eBADF, eINTR, eWOULDBLOCK, errnoToIOError, getErrno)
+ 
+ #if defined(mingw32_HOST_OS)
+ import Control.Exception (evaluate)
+@@ -235,26 +246,57 @@
+ -- @EWOULDBLOCK@ or similar, wait for the socket to be read-ready,
+ -- and try again.
+ throwSocketErrorWaitRead :: (Eq a, Num a) => Socket -> String -> IO a -> IO a
+-throwSocketErrorWaitRead s name io = withFdSocket s $ \fd ->
+-    throwSocketErrorIfMinus1RetryMayBlock name
+-      (threadWaitRead $ fromIntegral fd) io
++throwSocketErrorWaitRead s name io = guardedRetry G.withReadReady s name io
+ 
+ -- | Like 'throwSocketErrorIfMinus1Retry', but if the action fails with
+ -- @EWOULDBLOCK@ or similar, wait for the socket to be read-ready,
+ -- and try again.  If it fails with the error the user was expecting then
+ -- ignore the error
+ throwSocketErrorWaitReadBut :: (Eq a, Num a) => (CInt -> Bool) -> Socket -> String -> IO a -> IO a
+-throwSocketErrorWaitReadBut exempt s name io = withFdSocket s $ \fd ->
+-    throwSocketErrorIfMinus1RetryMayBlockBut exempt name
+-      (threadWaitRead $ fromIntegral fd) io
++throwSocketErrorWaitReadBut _exempt s name io = guardedRetry G.withReadReady s name io
+ 
+ -- | Like 'throwSocketErrorIfMinus1Retry', but if the action fails with
+ -- @EWOULDBLOCK@ or similar, wait for the socket to be write-ready,
+ -- and try again.
+ throwSocketErrorWaitWrite :: (Eq a, Num a) => Socket -> String -> IO a -> IO a
+-throwSocketErrorWaitWrite s name io = withFdSocket s $ \fd ->
+-    throwSocketErrorIfMinus1RetryMayBlock name
+-      (threadWaitWrite $ fromIntegral fd) io
++throwSocketErrorWaitWrite s name io = guardedRetry G.withWriteReady s name io
++
++-- | Try the action. If it fails with @EWOULDBLOCK@, wait on the guard of the
++-- socket and try again. The guard is held while the action runs, so the
++-- descriptor is not closed in the middle.
++guardedRetry
++    :: (Eq a, Num a)
++    => (G.Guard -> (Fd -> IO (Maybe a)) -> IO a)
++    -> Socket -> String -> IO a -> IO a
++guardedRetry withReady s name io =
++    guardToIOError name $ withReady (socketGuard s) $ \_ -> once
++  where
++    once = do
++        r <- io
++        if r == -1
++            then do
++                err <- getErrno
++                if err == eINTR
++                    then once
++                    else
++                        if err == eAGAIN || err == eWOULDBLOCK
++                            then return Nothing
++                            else throwErrno name
++            else return (Just r)
++
++-- | A closed guard is reported as @EBADF@, like the IO manager did.
++guardToIOError :: String -> IO a -> IO a
++guardToIOError name act = act `E.catch` \ge -> case ge of
++    G.GuardClosed _ -> ioError (errnoToIOError name eBADF Nothing Nothing)
++    _ -> E.throwIO ge
++
++-- | Wait until the socket is ready for reading (level semantics).
++waitReadSocket :: Socket -> IO ()
++waitReadSocket s = guardToIOError "waitReadSocket" $ G.guardWait G.DRead (socketGuard s)
++
++-- | Wait until the socket is ready for writing (level semantics).
++waitWriteSocket :: Socket -> IO ()
++waitWriteSocket s = guardToIOError "waitWriteSocket" $ G.guardWait G.DWrite (socketGuard s)
+ 
+ -- ---------------------------------------------------------------------------
+ -- WinSock support
+diff -ru -x dist-newstyle -x '*.log' -x config.status -x 'HsNet*' -x autom4te.cache -x network.buildinfo network-3.2.9.0/Network/Socket/STM.hs ../b/network-3.2.9.0/Network/Socket/STM.hs
+--- network-3.2.9.0/Network/Socket/STM.hs	2001-09-09 10:46:40.000000000 +0900
++++ ../b/network-3.2.9.0/Network/Socket/STM.hs	2026-12-04 00:03:57.572971274 +0900
+@@ -1,9 +1,11 @@
+ module Network.Socket.STM where
+ 
+-import Control.Concurrent
+ import Control.Concurrent.STM
++import qualified Control.Exception as E
++import Foreign.C.Error (eBADF, errnoToIOError)
++import Network.Socket.Internal (guardToIOError)
+ import Network.Socket.Types
+-import System.Posix.Types
++import qualified System.IO.Guarded.Core as G
+ 
+ -- | STM action to wait until the socket is ready for reading.
+ waitReadSocketSTM :: Socket -> IO (STM ())
+@@ -12,7 +14,7 @@
+ -- | STM action to wait until the socket is ready for reading and STM
+ --   action to cancel the waiting.
+ waitAndCancelReadSocketSTM :: Socket -> IO (STM (), IO ())
+-waitAndCancelReadSocketSTM s = withFdSocket s $ threadWaitReadSTM . Fd
++waitAndCancelReadSocketSTM = waitSTM G.DRead "threadWaitReadSTM"
+ 
+ -- | STM action to wait until the socket is ready for writing.
+ waitWriteSocketSTM :: Socket -> IO (STM ())
+@@ -21,4 +23,12 @@
+ -- | STM action to wait until the socket is ready for writing and STM
+ --   action to cancel the waiting.
+ waitAndCancelWriteSocketSTM :: Socket -> IO (STM (), IO ())
+-waitAndCancelWriteSocketSTM s = withFdSocket s $ threadWaitWriteSTM . Fd
++waitAndCancelWriteSocketSTM = waitSTM G.DWrite "threadWaitWriteSTM"
++
++waitSTM :: G.Dir -> String -> Socket -> IO (STM (), IO ())
++waitSTM dir name s = do
++    (w, cancel) <- guardToIOError name $ G.guardWaitSTM dir (socketGuard s)
++    let w' = w `catchSTM` \ge -> case ge of
++            G.GuardClosed _ -> throwSTM (errnoToIOError name eBADF Nothing Nothing)
++            _ -> throwSTM (ge :: G.GuardError)
++    return (w', cancel)
+diff -ru -x dist-newstyle -x '*.log' -x config.status -x 'HsNet*' -x autom4te.cache -x network.buildinfo network-3.2.9.0/Network/Socket/Syscall.hs ../b/network-3.2.9.0/Network/Socket/Syscall.hs
+--- network-3.2.9.0/Network/Socket/Syscall.hs	2001-09-09 10:46:40.000000000 +0900
++++ ../b/network-3.2.9.0/Network/Socket/Syscall.hs	2026-12-04 00:03:57.573128545 +0900
+@@ -16,7 +16,6 @@
+ import GHC.Conc (asyncDoProc)
+ #else
+ import Foreign.C.Error (getErrno, eINTR, eINPROGRESS)
+-import GHC.Conc (threadWaitWrite)
+ #endif
+ 
+ #ifdef HAVE_ADVANCED_SOCKET_FLAGS
+@@ -169,7 +168,7 @@
+              _otherwise             -> throwSocketError errLoc
+ 
+     connectBlocked = do
+-       withFdSocket s $ threadWaitWrite . fromIntegral
++       waitWriteSocket s
+        err <- getSocketOption s SoError
+        when (err /= 0) $ throwSocketErrorCode errLoc (fromIntegral err)
+ #endif
+diff -ru -x dist-newstyle -x '*.log' -x config.status -x 'HsNet*' -x autom4te.cache -x network.buildinfo network-3.2.9.0/Network/Socket/Types.hsc ../b/network-3.2.9.0/Network/Socket/Types.hsc
+--- network-3.2.9.0/Network/Socket/Types.hsc	2001-09-09 10:46:40.000000000 +0900
++++ ../b/network-3.2.9.0/Network/Socket/Types.hsc	2026-12-04 00:03:57.573182526 +0900
+@@ -14,6 +14,7 @@
+ module Network.Socket.Types (
+     -- * Socket type
+       Socket
++    , socketGuard
+     , withFdSocket
+     , unsafeFdSocket
+     , touchSocket
+@@ -23,6 +24,7 @@
+     , invalidateSocket
+     , close
+     , close'
++    , closeSocketWith
+     , c_close
+     -- * Types of socket
+     , SocketType(GeneralSocketType, UnsupportedSocketType, NoSocketType
+@@ -87,7 +89,9 @@
+ import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef', mkWeakIORef)
+ import Foreign.C.Error (throwErrno)
+ import Foreign.Marshal.Alloc
+-import GHC.Conc (closeFdWith)
++import qualified Control.Exception as E
++import Foreign.C.Error (Errno (..), errnoToIOError)
++import System.IO.Guarded.Core (Guard, GuardError (..), closeGuardWith, newGuard)
+ import System.Posix.Types (Fd)
+ import Control.DeepSeq (NFData (..))
+ import GHC.Exts (touch##)
+@@ -108,13 +112,17 @@
+ -----------------------------------------------------------------------------
+ 
+ -- | Basic type for a socket.
+-data Socket = Socket (IORef CInt) CInt {- for Show -}
++data Socket = Socket (IORef CInt) CInt {- for Show -} Guard
++
++-- | The guard object that owns the file descriptor of the socket.
++socketGuard :: Socket -> Guard
++socketGuard (Socket _ _ g) = g
+ 
+ instance Show Socket where
+-    show (Socket _ ofd) = "<socket: " ++ show ofd ++ ">"
++    show (Socket _ ofd _) = "<socket: " ++ show ofd ++ ">"
+ 
+ instance Eq Socket where
+-    Socket ref1 _ == Socket ref2 _ = ref1 == ref2
++    Socket ref1 _ _ == Socket ref2 _ _ = ref1 == ref2
+ 
+ {-# DEPRECATED fdSocket "Use withFdSocket or unsafeFdSocket instead" #-}
+ -- | Currently, this is an alias of `unsafeFdSocket`.
+@@ -144,7 +152,7 @@
+ --
+ --   A safer option is to use 'withFdSocket' instead.
+ unsafeFdSocket :: Socket -> IO CInt
+-unsafeFdSocket (Socket ref _) = readIORef ref
++unsafeFdSocket (Socket ref _ _) = readIORef ref
+ 
+ -- | Ensure that the given 'Socket' stays alive (i.e. not garbage-collected)
+ --   at the given place in the sequence of IO actions. This function can be
+@@ -155,7 +163,7 @@
+ -- > -- using fd with blocking operations such as accept(2)
+ -- > touchSocket sock
+ touchSocket :: Socket -> IO ()
+-touchSocket (Socket ref _) = touch ref
++touchSocket (Socket ref _ _) = touch ref
+ 
+ touch :: IORef a -> IO ()
+ touch (IORef (STRef mutVar)) =
+@@ -176,7 +184,7 @@
+ --
+ -- Since: 3.1.0.0
+ withFdSocket :: Socket -> (CInt -> IO r) -> IO r
+-withFdSocket (Socket ref _) f = do
++withFdSocket (Socket ref _ _) f = do
+   fd <- readIORef ref
+   -- Should we throw an exception if the socket is already invalid?
+   -- That will catch some mistakes but certainly not all.
+@@ -217,7 +225,12 @@
+ mkSocket :: CInt -> IO Socket
+ mkSocket fd = do
+     ref <- newIORef fd
+-    let s = Socket ref fd
++    -- The descriptor is registered to epoll here, once, for its whole life.
++    g <- newGuard (fromIntegral fd) `E.catch` \ge -> case ge of
++        GuardRegisterFailed _ e ->
++            ioError (errnoToIOError "Network.Socket.mkSocket" (Errno (fromIntegral e)) Nothing Nothing)
++        _ -> E.throwIO ge
++    let s = Socket ref fd g
+     void $ mkWeakIORef ref $ close s
+     return s
+ 
+@@ -233,7 +246,7 @@
+    -> (CInt -> IO a)
+    -> (CInt -> IO a)
+    -> IO a
+-invalidateSocket (Socket ref _) errorAction normalAction = do
++invalidateSocket (Socket ref _ _) errorAction normalAction = do
+     oldfd <- atomicModifyIORef' ref $ \cur -> (invalidSocket, cur)
+     if oldfd == invalidSocket then errorAction oldfd else normalAction oldfd
+ 
+@@ -246,26 +259,27 @@
+ --   the other use 'close', unexpected behavior may happen.
+ --   For more information, please refer to the documentation of 'unsafeFdSocket'.
+ close :: Socket -> IO ()
+-close s = invalidateSocket s (\_ -> return ()) $ \oldfd -> do
+-    -- closeFdWith avoids the deadlock of IO manager.
+-    closeFdWith closeFd (toFd oldfd)
++close s = invalidateSocket s (\_ -> return ()) $ \_oldfd -> do
++    -- The guard wakes up waiters, waits for the holders and then closes.
++    closeGuardWith closeFd (socketGuard s)
+   where
+-    toFd :: CInt -> Fd
+-    toFd = fromIntegral
+     -- closeFd ignores the return value of c_close and
+     -- does not throw exceptions
+     closeFd :: Fd -> IO ()
+     closeFd = void . c_close . fromIntegral
+ 
++-- | Close the socket with the given action for the file descriptor.
++--   The action runs exactly once, after all waiters and holders are gone.
++closeSocketWith :: (Fd -> IO ()) -> Socket -> IO ()
++closeSocketWith closeFd s = invalidateSocket s (\_ -> return ()) $ \_oldfd ->
++    closeGuardWith closeFd (socketGuard s)
++
+ -- | Close the socket. This function throws exceptions if
+ --   the underlying system call returns errors.
+ close' :: Socket -> IO ()
+-close' s = invalidateSocket s (\_ -> return ()) $ \oldfd -> do
+-    -- closeFdWith avoids the deadlock of IO manager.
+-    closeFdWith closeFd (toFd oldfd)
++close' s = invalidateSocket s (\_ -> return ()) $ \_oldfd -> do
++    closeGuardWith closeFd (socketGuard s)
+   where
+-    toFd :: CInt -> Fd
+-    toFd = fromIntegral
+     closeFd :: Fd -> IO ()
+     closeFd fd = do
+         ret <- c_close $ fromIntegral fd
+diff -ru -x dist-newstyle -x '*.log' -x config.status -x 'HsNet*' -x autom4te.cache -x network.buildinfo network-3.2.9.0/network.cabal ../b/network-3.2.9.0/network.cabal
+--- network-3.2.9.0/network.cabal	2001-09-09 10:46:40.000000000 +0900
++++ ../b/network-3.2.9.0/network.cabal	2026-12-04 00:03:57.574011935 +0900
+@@ -134,7 +134,8 @@
+         bytestring >=0.10,
+         deepseq,
+         directory,
+-        stm
++        stm,
++        guarded-io
+ 
+     if !os(windows)
+         other-modules:
